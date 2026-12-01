@@ -16,6 +16,7 @@
 //! visible.
 
 use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -48,6 +49,26 @@ thread_local! {
     /// (None = no key needed, the overlay follows every drag).
     static TRIGGER: Cell<Option<HOT_KEY_MODIFIERS>> = const { Cell::new(None) };
     static DRAGGED: Cell<isize> = const { Cell::new(0) };
+    /// Unsnap ended the move loop (WM_CANCELMODE) and restarts it with
+    /// SC_DRAGMOVE: (hwnd, when). The MOVESIZEEND/START pair in between
+    /// is not a drop, the drag and its overlay carry on.
+    static RESTART: Cell<Option<(isize, Instant)>> = const { Cell::new(None) };
+}
+
+/// How long a restarted move loop may take to begin before the drag is
+/// dropped (app ignored SC_DRAGMOVE).
+const RESTART_GRACE: Duration = Duration::from_millis(500);
+
+/// The move loop of `hwnd` is about to end and restart (unsnap).
+pub fn expect_restart(hwnd: isize) {
+    if dragged() == hwnd {
+        RESTART.with(|r| r.set(Some((hwnd, Instant::now()))));
+    }
+}
+
+/// `hwnd`'s move loop is being restarted: its MOVESIZEEND is no drop.
+pub fn restarting(hwnd: isize) -> bool {
+    RESTART.with(|r| matches!(r.get(), Some((h, _)) if h == hwnd))
 }
 
 /// Overlay windows are up.
@@ -90,6 +111,12 @@ pub fn begin(
     layouts: &LayoutSet,
     trigger: Option<HOT_KEY_MODIFIERS>,
 ) {
+    if restarting(hwnd) {
+        // same drag, new move loop: keep the overlay as it is
+        RESTART.with(|r| r.set(None));
+        poll();
+        return;
+    }
     end();
     DRAGGED.with(|d| d.set(hwnd));
     TRIGGER.with(|t| t.set(trigger));
@@ -127,7 +154,10 @@ fn open_now() {
             ..Default::default()
         };
         RegisterClassExW(&wc);
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
         for (mon, layout) in set {
+            let hot = layout.zone_at_point(&mon.work, pt.x, pt.y);
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST
                     | WS_EX_LAYERED
@@ -158,10 +188,13 @@ fn open_now() {
                     hwnd,
                     mon: mon.clone(),
                     layout,
-                    hot: None,
+                    hot,
                 })
             });
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // paint now: a queued WM_PAINT waits behind the WinEvent flood
+            // of the drag and a quick drop never saw the zones
+            let _ = UpdateWindow(hwnd);
         }
     }
     if active() {
@@ -190,6 +223,14 @@ pub fn poll() {
     if !dragging() {
         return;
     }
+    // the restarted move loop never began: drop the drag once the button
+    // is up (or after a grace period)
+    if RESTART.with(|r| r.get()).is_some_and(|(_, t)| {
+        t.elapsed() > RESTART_GRACE || !crate::hotkeys::button_down()
+    }) {
+        end();
+        return;
+    }
     if trigger_held() {
         if !active() {
             open_now();
@@ -207,17 +248,26 @@ fn update_hot() {
     unsafe {
         let _ = GetCursorPos(&mut pt);
     }
-    WINS.with(|w| {
-        for dw in w.borrow_mut().iter_mut() {
-            let hot = dw.layout.zone_at_point(&dw.mon.work, pt.x, pt.y);
-            if hot != dw.hot {
-                dw.hot = hot;
-                unsafe {
-                    let _ = InvalidateRect(Some(dw.hwnd), None, false);
-                }
-            }
-        }
+    let changed: Vec<HWND> = WINS.with(|w| {
+        w.borrow_mut()
+            .iter_mut()
+            .filter_map(|dw| {
+                let hot = dw.layout.zone_at_point(&dw.mon.work, pt.x, pt.y);
+                (hot != dw.hot).then(|| {
+                    dw.hot = hot;
+                    dw.hwnd
+                })
+            })
+            .collect()
     });
+    // repaint now, outside the borrow: WM_PAINT is sent synchronously and
+    // the wndproc reads WINS again
+    for h in changed {
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
+            let _ = UpdateWindow(h);
+        }
+    }
 }
 
 /// Zone rect under the cursor right now (None when the overlay is
@@ -240,6 +290,7 @@ pub fn target_at_cursor() -> Option<Rect> {
 /// Stop tracking the drag and destroy any overlay windows.
 pub fn end() {
     DRAGGED.with(|d| d.set(0));
+    RESTART.with(|r| r.set(None));
     TRIGGER.with(|t| t.set(None));
     PENDING.with(|p| p.borrow_mut().clear());
     close_now();

@@ -4,8 +4,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_CONTROL,
-    VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    VK_LBUTTON, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
 
 use crate::config::HotkeyConfig;
 
@@ -50,6 +51,12 @@ pub fn mods_held(m: HOT_KEY_MODIFIERS) -> bool {
         && (m.0 & MOD_CONTROL.0 == 0 || down(VK_CONTROL.0))
         && (m.0 & MOD_ALT.0 == 0 || down(VK_MENU.0))
         && (m.0 & MOD_WIN.0 == 0 || down(VK_LWIN.0) || down(VK_RWIN.0))
+}
+
+/// Left mouse button is down right now (physical button, swap ignored).
+pub fn button_down() -> bool {
+    let vk = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 { VK_RBUTTON } else { VK_LBUTTON };
+    unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
 }
 
 /// Parse "Mod+Mod+Key" into (modifiers, vk). Returns None when malformed.

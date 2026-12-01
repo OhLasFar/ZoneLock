@@ -266,7 +266,6 @@ fn unsnap_on_drag(hwnd: HWND) {
     // re-applies it on the next mouse move, so a plain resize does not
     // stick. End that loop, resize under the cursor, then start a new
     // move loop: the button is still down, the drag simply goes on.
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
     use windows::Win32::UI::WindowsAndMessaging::{
         PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_CANCELMODE, WM_SYSCOMMAND,
     };
@@ -282,8 +281,11 @@ fn unsnap_on_drag(hwnd: HWND) {
         );
     }
     let ok = place::apply(hwnd, &to);
-    let held = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0;
+    let held = crate::hotkeys::button_down();
     if ok && held {
+        // the MOVESIZEEND caused by WM_CANCELMODE is not a drop: keep the
+        // drag (and its overlay) alive until the restarted loop begins
+        dragzones::expect_restart(h);
         const SC_DRAGMOVE: usize = 0xF012; // SC_MOVE | HTCAPTION
         unsafe {
             let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_DRAGMOVE), LPARAM(0));
@@ -887,6 +889,7 @@ pub fn run(shared: Arc<Shared>) {
 
         let tid = windows::Win32::System::Threading::GetCurrentThreadId();
         let mut msg = MSG::default();
+        let mut last_full = Instant::now();
         loop {
             if !shared.running.load(Ordering::Relaxed) {
                 break;
@@ -896,7 +899,7 @@ pub fn run(shared: Arc<Shared>) {
             // fast to track the cursor for the zone highlight.
             let desk_wait = with_ctx(|c| c.desk_due.is_some()).unwrap_or(false);
             let wait_ms = if dragzones::dragging() {
-                30
+                15
             } else if desk_wait {
                 50
             } else {
@@ -926,7 +929,18 @@ pub fn run(shared: Arc<Shared>) {
             if wait.0 == 0xFFFFFFFF {
                 continue; // WAIT_FAILED
             }
+            // During a drag every mouse move wakes us (cursor/window
+            // LOCATIONCHANGE): only the overlay is refreshed then, the full
+            // tick (display enumeration, registry reads) waits its turn so
+            // the overlay opens and paints at once.
+            if dragzones::dragging() {
+                dragzones::poll();
+                if last_full.elapsed() < Duration::from_millis(TICK_MS as u64) {
+                    continue;
+                }
+            }
             periodic_tick(&shared, tid);
+            last_full = Instant::now();
         }
         dragzones::end();
         let _ = UnhookWinEvent(h1);
@@ -967,7 +981,7 @@ fn on_drag_start(hwnd: HWND) {
 }
 
 fn on_drag_end(hwnd: HWND) {
-    if !dragzones::dragging() {
+    if !dragzones::dragging() || dragzones::restarting(hwnd.0 as isize) {
         return;
     }
     let target = dragzones::target_at_cursor();
@@ -990,11 +1004,6 @@ fn on_drag_end(hwnd: HWND) {
 }
 
 fn periodic_tick(shared: &Arc<Shared>, _tid: u32) {
-    // Show/hide the drag overlay with the live trigger state and keep the
-    // highlight in sync (the modifier may go down mid-drag).
-    if dragzones::dragging() {
-        dragzones::poll();
-    }
     // Refresh monitors (hot-plug, resolution, scale, taskbar moves).
     let mons = monitor::enumerate();
     let changed_from = {
