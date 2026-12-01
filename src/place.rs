@@ -165,21 +165,18 @@ pub fn hold_fullscreen(hwnd: HWND, rect: &Rect) -> bool {
     }
 }
 
-/// Put `hwnd` exactly on `rect` (window coordinates, no compensation).
-/// Returns false if the window vanished.
-/// `apply`, then with "Force small zones" on: when the app clamped itself
-/// back to a minimum bigger than `rect` (Chromium does right after
-/// leaving fullscreen), place it again past the WM_GETMINMAXINFO clamp,
-/// like `fit_or_force` does for zones. `rect` is a window rect.
-pub fn apply_keep(hwnd: HWND, rect: &Rect) -> bool {
-    let ok = apply(hwnd, rect);
-    if !ok || !FORCE_SMALL.load(std::sync::atomic::Ordering::Relaxed) {
-        return ok;
+/// With "Force small zones" on: when the app clamped itself to a minimum
+/// bigger than `rect` (Chromium does right after leaving fullscreen),
+/// place it again past the WM_GETMINMAXINFO clamp, like `fit_or_force`
+/// does for zones. `rect` is a window rect.
+fn force_if_bigger(hwnd: HWND, rect: &Rect) {
+    if !FORCE_SMALL.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
     }
     unsafe {
         let mut wr = RECT::default();
         if GetWindowRect(hwnd, &mut wr).is_err() {
-            return ok;
+            return;
         }
         if wr.right - wr.left > rect.width() + 3 || wr.bottom - wr.top > rect.height() + 3 {
             let _ = SetWindowPos(
@@ -193,9 +190,19 @@ pub fn apply_keep(hwnd: HWND, rect: &Rect) -> bool {
             );
         }
     }
+}
+
+/// `apply` + `force_if_bigger`: back to a rect the app may resist.
+pub fn apply_keep(hwnd: HWND, rect: &Rect) -> bool {
+    let ok = apply(hwnd, rect);
+    if ok {
+        force_if_bigger(hwnd, rect);
+    }
     ok
 }
 
+/// Put `hwnd` exactly on `rect` (window coordinates, no compensation).
+/// Returns false if the window vanished.
 pub fn apply(hwnd: HWND, rect: &Rect) -> bool {
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() {
@@ -310,6 +317,9 @@ pub fn lock_borderless(hwnd: HWND, rect: &Rect) -> Option<(i64, i64)> {
             ),
         )
         .ok()?;
+        // Stable fullscreen of a Chromium app: it clamps to its minimum
+        // like in a zone, so "Force small zones" applies here too
+        fit_or_force(hwnd, rect);
         keep_on_screen(hwnd, SET_WINDOW_POS_FLAGS(0));
         Some((style, exstyle))
     }
@@ -327,7 +337,7 @@ pub fn release_borderless(hwnd: HWND, rect: &Rect, style: i64, exstyle: i64) -> 
         if exstyle != 0 {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exstyle as isize);
         }
-        SetWindowPos(
+        let ok = SetWindowPos(
             hwnd,
             Some(HWND_TOP),
             rect.left,
@@ -338,7 +348,13 @@ pub fn release_borderless(hwnd: HWND, rect: &Rect, style: i64, exstyle: i64) -> 
                 PLACE_FLAGS.0 | SWP_FRAMECHANGED.0 | SWP_SHOWWINDOW.0,
             ),
         )
-        .is_ok()
+        .is_ok();
+        if ok {
+            // with its frame back the app clamps to its minimum again
+            force_if_bigger(hwnd, rect);
+            keep_on_screen(hwnd, SET_WINDOW_POS_FLAGS(0));
+        }
+        ok
     }
 }
 
