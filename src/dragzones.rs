@@ -42,17 +42,22 @@ struct DragWin {
 
 thread_local! {
     static WINS: RefCell<Vec<DragWin>> = const { RefCell::new(Vec::new()) };
-    /// Monitor+layout snapshot taken at MOVESIZESTART, consumed lazily
-    /// when the trigger first goes down.
+    /// Monitor+layout snapshot taken at MOVESIZESTART.
     static PENDING: RefCell<Vec<(Monitor, Layout)>> = const { RefCell::new(Vec::new()) };
     /// Modifier set that opens the overlay for the current drag
     /// (None = no key needed, the overlay follows every drag).
     static TRIGGER: Cell<Option<HOT_KEY_MODIFIERS>> = const { Cell::new(None) };
     static DRAGGED: Cell<isize> = const { Cell::new(0) };
+    /// The overlay windows are visible (alpha > 0). They are created and
+    /// painted fully transparent at MOVESIZESTART, so showing them is
+    /// only an alpha change: every screen at once, no paint delay.
+    static SHOWN: Cell<bool> = const { Cell::new(false) };
     /// Unsnap ended the move loop (WM_CANCELMODE) and restarts it with
     /// SC_DRAGMOVE: (hwnd, when). The MOVESIZEEND/START pair in between
     /// is not a drop, the drag and its overlay carry on.
     static RESTART: Cell<Option<(isize, Instant)>> = const { Cell::new(None) };
+    /// Time spent creating + painting the hidden overlay (log only).
+    static PREP_MS: Cell<u32> = const { Cell::new(0) };
 }
 
 /// How long a restarted move loop may take to begin before the drag is
@@ -71,8 +76,12 @@ pub fn restarting(hwnd: isize) -> bool {
     RESTART.with(|r| matches!(r.get(), Some((h, _)) if h == hwnd))
 }
 
-/// Overlay windows are up.
+/// The overlay is visible.
 pub fn active() -> bool {
+    SHOWN.with(|v| v.get())
+}
+
+fn created() -> bool {
     WINS.with(|w| !w.borrow().is_empty())
 }
 
@@ -131,19 +140,24 @@ pub fn begin(
             })
             .collect();
     });
+    create_hidden();
     if trigger_held() {
         open_now();
     }
 }
 
-fn open_now() {
-    if active() {
+/// Create one overlay window per screen, painted but fully transparent
+/// (and click-through), ready to be revealed.
+fn create_hidden() {
+    if created() {
         return;
     }
     let set = PENDING.with(|p| p.borrow().clone());
     if set.is_empty() {
         return;
     }
+    let t0 = Instant::now();
+    let wanted = set.len();
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSEXW {
@@ -176,11 +190,16 @@ fn open_now() {
                 Some(hinst.into()),
                 None,
             );
-            let Ok(hwnd) = hwnd else { continue };
+            let Ok(hwnd) = hwnd else {
+                crate::log::line(format!("drag-overlay: no window for {}", mon.name));
+                continue;
+            };
+            // fully transparent until every screen is painted, then all
+            // are revealed together (not one screen after the other)
             let _ = SetLayeredWindowAttributes(
                 hwnd,
                 windows::Win32::Foundation::COLORREF(0),
-                ALPHA,
+                0,
                 LWA_ALPHA,
             );
             WINS.with(|w| {
@@ -197,16 +216,55 @@ fn open_now() {
             let _ = UpdateWindow(hwnd);
         }
     }
-    if active() {
-        crate::log::line(format!(
-            "drag-overlay open hwnd={:#x}",
-            dragged()
-        ));
-        update_hot();
+    let made = WINS.with(|w| w.borrow().len());
+    if made != wanted {
+        crate::log::line(format!("drag-overlay: {made}/{wanted} screens"));
+    }
+    PREP_MS.with(|c| c.set(t0.elapsed().as_millis() as u32));
+}
+
+fn set_alpha(a: u8) {
+    let hwnds: Vec<HWND> = WINS.with(|w| w.borrow().iter().map(|d| d.hwnd).collect());
+    for h in hwnds {
+        unsafe {
+            let _ = SetLayeredWindowAttributes(
+                h,
+                windows::Win32::Foundation::COLORREF(0),
+                a,
+                LWA_ALPHA,
+            );
+        }
     }
 }
 
+/// Reveal the overlay on every screen at once.
+fn open_now() {
+    if active() {
+        return;
+    }
+    create_hidden();
+    if !created() {
+        return;
+    }
+    update_hot(); // the cursor moved since the windows were painted
+    set_alpha(ALPHA);
+    SHOWN.with(|v| v.set(true));
+    crate::log::line(format!(
+        "drag-overlay open hwnd={:#x} screens={} (prepared in {} ms)",
+        dragged(),
+        WINS.with(|w| w.borrow().len()),
+        PREP_MS.with(|c| c.get())
+    ));
+}
+
+/// Hide the overlay but keep it ready for the next trigger press.
+fn hide_now() {
+    set_alpha(0);
+    SHOWN.with(|v| v.set(false));
+}
+
 fn close_now() {
+    SHOWN.with(|v| v.set(false));
     let hwnds: Vec<HWND> =
         WINS.with(|w| w.borrow_mut().drain(..).map(|d| d.hwnd).collect());
     for h in hwnds {
@@ -237,9 +295,14 @@ pub fn poll() {
         } else {
             update_hot();
         }
-    } else if active() {
-        close_now();
-        crate::log::line("drag-overlay hidden (trigger released)");
+    } else {
+        if active() {
+            hide_now();
+            crate::log::line("drag-overlay hidden (trigger released)");
+        }
+        // keep the hidden overlay's highlight under the cursor, so a
+        // trigger press shows it with no repaint
+        update_hot();
     }
 }
 

@@ -395,7 +395,25 @@ pub unsafe fn buffered_paint(hwnd: windows::Win32::Foundation::HWND, w: i32, h: 
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
     let mem = CreateCompatibleDC(Some(hdc));
-    let bmp = CreateCompatibleBitmap(hdc, w, h);
+    // 32-bit top-down DIB: GDI+ draws straight into its memory (a
+    // compatible DDB made the anti-aliased shapes ~3x slower)
+    let bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let bmp = match CreateDIBSection(Some(hdc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        Ok(b) if !b.is_invalid() => b,
+        _ => CreateCompatibleBitmap(hdc, w, h),
+    };
     let old = SelectObject(mem, bmp.into());
     f(mem);
     let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
